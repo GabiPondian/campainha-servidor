@@ -3,8 +3,9 @@
  *
  * - API HTTP em Node.js (sem dependências externas).
  * - Banco SQLite embutido (node:sqlite).
- * - Push pelo ntfy.sh (HTTP): o receptor mantém uma assinatura aberta no
- *   tópico secreto dele e recebe a chamada na hora, sem serviços do Google.
+ * - Entrega da chamada pelo próprio servidor: o receptor mantém um stream
+ *   aberto em /<topico secreto>/json e recebe a chamada na hora, sem
+ *   serviços do Google e sem depender de terceiros.
  *
  * Autenticação dos aparelhos: Authorization: Bearer <dispositivoId>.<token>
  * O token é aleatório, fica só no armazenamento seguro do celular e o servidor
@@ -21,7 +22,6 @@ import {
 } from "./remoto";
 
 const PORTA = Number(process.env.PORT ?? 3000);
-const NTFY_BASE = (process.env.NTFY_BASE ?? "https://ntfy.sh").replace(/\/+$/, "");
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? "";
 const VERSAO = "1.0.0";
 
@@ -241,33 +241,72 @@ function responder(res: ServerResponse, status: number, corpo: unknown): void {
 }
 
 // ---------------------------------------------------------------------------
-// Push via ntfy
+// Stream de eventos por tópico (entrega direta ao receptor)
 // ---------------------------------------------------------------------------
 
-async function publicarNoNtfy(topico: string, payload: Record<string, unknown>): Promise<void> {
-  const controlador = new AbortController();
-  const temporizador = setTimeout(() => controlador.abort(), 8000);
-  try {
-    const resposta = await fetch(`${NTFY_BASE}/${encodeURIComponent(topico)}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "text/plain; charset=utf-8",
-        Title: "Chamada recebida",
-        Priority: "5",
-        Tags: "bell",
-        // Não guarda a mensagem no servidor e não encaminha para o FCM (Google).
-        Cache: "no",
-        Firebase: "no",
-      },
-      body: JSON.stringify(payload),
-      signal: controlador.signal,
-    });
-    if (!resposta.ok) {
-      throw new Error(`ntfy respondeu ${resposta.status}`);
-    }
-  } finally {
-    clearTimeout(temporizador);
+const ROTA_STREAM = /^\/(campainha_[a-f0-9]{32})\/json$/;
+const ouvintesPorTopico = new Map<string, Set<ServerResponse>>();
+
+function abrirStream(topico: string, req: IncomingMessage, res: ServerResponse): void {
+  res.writeHead(200, {
+    "Content-Type": "application/x-ndjson; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+    "Access-Control-Allow-Origin": "*",
+  });
+  res.flushHeaders?.();
+  res.write("\n");
+
+  let conjunto = ouvintesPorTopico.get(topico);
+  if (!conjunto) {
+    conjunto = new Set();
+    ouvintesPorTopico.set(topico, conjunto);
   }
+  conjunto.add(res);
+
+  // Linhas em branco mantêm a conexão viva em proxies e evitam timeout do Render.
+  const batimento = setInterval(() => {
+    try {
+      res.write("\n");
+    } catch {
+      // conexão já encerrada
+    }
+  }, 25000);
+
+  const encerrar = () => {
+    clearInterval(batimento);
+    const atual = ouvintesPorTopico.get(topico);
+    if (atual) {
+      atual.delete(res);
+      if (atual.size === 0) ouvintesPorTopico.delete(topico);
+    }
+  };
+  req.on("close", encerrar);
+  res.on("close", encerrar);
+  res.on("error", encerrar);
+}
+
+function publicarNoTopico(topico: string, payload: Record<string, unknown>): number {
+  const conjunto = ouvintesPorTopico.get(topico);
+  if (!conjunto || conjunto.size === 0) return 0;
+  const linha = `${JSON.stringify({
+    id: randomUUID(),
+    time: Math.floor(Date.now() / 1000),
+    event: "message",
+    topic: topico,
+    message: JSON.stringify(payload),
+  })}\n`;
+  let entregues = 0;
+  for (const destino of [...conjunto]) {
+    try {
+      destino.write(linha);
+      entregues += 1;
+    } catch {
+      conjunto.delete(destino);
+    }
+  }
+  return entregues;
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +331,13 @@ async function tratar(req: IncomingMessage, res: ServerResponse): Promise<void> 
       persistencia: armazenamentoRemotoAtivo() ? "upstash" : "local",
       hora: Date.now(),
     });
+    return;
+  }
+
+  // ---------------------------------------------- stream do receptor
+  const rotaStream = metodo === "GET" ? ROTA_STREAM.exec(rota) : null;
+  if (rotaStream) {
+    abrirStream(rotaStream[1], req, res);
     return;
   }
 
@@ -593,24 +639,16 @@ async function tratar(req: IncomingMessage, res: ServerResponse): Promise<void> 
       return;
     }
 
-    try {
-      await publicarNoNtfy(preparo.topico, {
-        tipo: "chamada",
-        chamadaId,
-        transmissorId: transmissor.id,
-        transmissorNome: preparo.transmissorNome,
-        dataHora: new Date(preparo.dataHoraMs).toISOString(),
-        conexaoId: preparo.conexaoId,
-      });
-    } catch (erro) {
-      console.error("Falha ao publicar no ntfy:", erro);
-      db.prepare(
-        "UPDATE chamadas SET status_envio = 'falha', motivo_falha = 'falha_push' WHERE id = ?"
-      ).run(chamadaId);
-      throw new HttpError(
-        502,
-        "Não foi possível entregar a chamada ao receptor. Verifique a internet do receptor."
-      );
+    const entregues = publicarNoTopico(preparo.topico, {
+      tipo: "chamada",
+      chamadaId,
+      transmissorId: transmissor.id,
+      transmissorNome: preparo.transmissorNome,
+      dataHora: new Date(preparo.dataHoraMs).toISOString(),
+      conexaoId: preparo.conexaoId,
+    });
+    if (entregues === 0) {
+      console.log(`Chamada ${chamadaId} gravada, mas nenhum receptor conectado no momento.`);
     }
 
     responder(res, 200, {
@@ -618,6 +656,7 @@ async function tratar(req: IncomingMessage, res: ServerResponse): Promise<void> 
       chamadaId,
       duplicada: false,
       dataHoraMs: preparo.dataHoraMs,
+      entregueAgora: entregues > 0,
     });
     return;
   }
@@ -768,7 +807,7 @@ async function principal(): Promise<void> {
   abrirBanco();
   servidor.listen(PORTA, "0.0.0.0", () => {
     console.log(`Servidor da Campainha ouvindo em http://0.0.0.0:${PORTA}`);
-    console.log(`Push (ntfy): ${NTFY_BASE}`);
+    console.log("Entrega de chamadas: stream direto no próprio servidor");
     if (armazenamentoRemotoAtivo()) console.log("Persistência: Upstash Redis (REST)");
   });
 }
