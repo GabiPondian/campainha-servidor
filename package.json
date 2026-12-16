@@ -1,0 +1,20 @@
+{
+  "name": "campainha-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Servidor da Campainha: API em Node.js, banco SQLite e push via ntfy.sh.",
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node --disable-warning=ExperimentalWarning dist/index.js",
+    "dev": "npm run build && npm start"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.6.0"
+  }
+}
